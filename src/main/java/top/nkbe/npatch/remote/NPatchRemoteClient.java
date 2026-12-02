@@ -448,7 +448,7 @@ public final class NPatchRemoteClient {
                 task = initialLoad;
             }
             try {
-                await(task, deadline);
+                await(task, deadline, null);
             } catch (RemoteException exception) {
                 throw new IllegalStateException("Cannot read NPatch remote preferences", exception);
             }
@@ -467,12 +467,14 @@ public final class NPatchRemoteClient {
 
         private void delete() throws RemoteException {
             long deadline = System.nanoTime() + IPC_WAIT_NANOS;
+            WritePermit permit = new WritePermit(deadline);
             CompletableFuture<Void> task;
             synchronized (this) {
                 task = enqueue(() -> {
-                    requireTime(deadline);
+                    Bundle request = new PreferenceDiff(true, Collections.emptySet(), Collections.emptyMap()).toBundle();
+                    permit.beginDispatch();
                     try {
-                        service.deleteRemotePreferences(group);
+                        service.updateRemotePreferences(group, request);
                     } catch (IllegalStateException exception) {
                         throw remoteWriteFailure(exception);
                     }
@@ -483,7 +485,7 @@ public final class NPatchRemoteClient {
                     }
                 });
             }
-            await(task, deadline);
+            await(task, deadline, permit);
         }
 
         private static RemoteException remoteWriteFailure(IllegalStateException exception) {
@@ -535,20 +537,43 @@ public final class NPatchRemoteClient {
             return next;
         }
 
-        private static void requireTime(long deadline) throws RemoteException {
-            if (deadline - System.nanoTime() <= 0) {
-                throw new RemoteException("NPatch remote preferences timed out before sending");
+        private static final class WritePermit {
+            private enum State { QUEUED, DISPATCHING, CANCELLED }
+
+            private final long deadline;
+            private State state = State.QUEUED;
+
+            WritePermit(long deadline) {
+                this.deadline = deadline;
+            }
+
+            synchronized void beginDispatch() throws RemoteException {
+                if (state == State.QUEUED && deadline - System.nanoTime() > 0) {
+                    state = State.DISPATCHING;
+                    return;
+                }
+                cancelBeforeDispatch();
+                throw new RemoteException("NPatch remote preferences write expired or cancelled before sending");
+            }
+
+            synchronized boolean cancelBeforeDispatch() {
+                if (state == State.DISPATCHING) {
+                    return false;
+                }
+                state = State.CANCELLED;
+                return true;
             }
         }
 
-        private static void await(CompletableFuture<Void> task, long deadline) throws RemoteException {
+        private static void await(CompletableFuture<Void> task, long deadline, WritePermit permit)
+                throws RemoteException {
             try {
                 task.get(Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
             } catch (InterruptedException exception) {
                 Thread.currentThread().interrupt();
-                throw new RemoteException("NPatch remote preferences wait interrupted");
+                throw incompleteWait(permit, "wait interrupted");
             } catch (TimeoutException exception) {
-                throw new RemoteException("NPatch remote preferences timed out");
+                throw incompleteWait(permit, "timed out");
             } catch (ExecutionException exception) {
                 Throwable cause = exception.getCause();
                 if (cause instanceof RemoteException) {
@@ -559,6 +584,14 @@ public final class NPatchRemoteClient {
                 }
                 throw new CompletionException(cause);
             }
+        }
+
+        private static RemoteException incompleteWait(WritePermit permit, String reason) {
+            String detail = "";
+            if (permit != null) {
+                detail = permit.cancelBeforeDispatch() ? " before sending" : " after dispatch; result unknown";
+            }
+            return new RemoteException("NPatch remote preferences " + reason + detail);
         }
 
         @Override
@@ -633,17 +666,12 @@ public final class NPatchRemoteClient {
             }
         }
 
-        private synchronized CompletableFuture<Void> write(PreferenceDiff diff, boolean optimistic, long deadline) {
+        private synchronized CompletableFuture<Void> write(PreferenceDiff diff, WritePermit permit) {
             if (diff == null) {
                 return tail;
             }
-            CompletableFuture<Void> task = enqueue(() -> {
-                if (!optimistic) {
-                    requireTime(deadline);
-                }
-                writeToRemote(diff, optimistic);
-            });
-            if (optimistic) {
+            CompletableFuture<Void> task = enqueue(() -> writeToRemote(diff, permit));
+            if (permit == null) {
                 pendingApplies.addLast(diff);
                 Map<String, Object> updated = new HashMap<>(values);
                 diff.applyTo(updated);
@@ -652,10 +680,15 @@ public final class NPatchRemoteClient {
             return task;
         }
 
-        private void writeToRemote(PreferenceDiff diff, boolean optimistic) throws RemoteException {
+        private void writeToRemote(PreferenceDiff diff, WritePermit permit) throws RemoteException {
+            boolean optimistic = permit == null;
             boolean acknowledged = false;
             try {
-                service.updateRemotePreferences(group, diff.toBundle());
+                Bundle request = diff.toBundle();
+                if (permit != null) {
+                    permit.beginDispatch();
+                }
+                service.updateRemotePreferences(group, request);
                 acknowledged = true;
             } catch (IllegalStateException exception) {
                 throw remoteWriteFailure(exception);
@@ -746,6 +779,7 @@ public final class NPatchRemoteClient {
             Bundle toBundle() {
                 Bundle diff = new Bundle();
                 diff.putBoolean("clear", clear);
+                diff.putBoolean("reportWriteFailure", true);
                 diff.putSerializable("delete", deletes);
                 diff.putSerializable("put", puts);
                 return diff;
@@ -812,8 +846,10 @@ public final class NPatchRemoteClient {
             @Override
             public boolean commit() {
                 long deadline = System.nanoTime() + IPC_WAIT_NANOS;
+                PreferenceDiff diff = buildDiff();
+                WritePermit permit = diff == null ? null : new WritePermit(deadline);
                 try {
-                    await(write(buildDiff(), false, deadline), deadline);
+                    await(write(diff, permit), deadline, permit);
                     return true;
                 } catch (RemoteException exception) {
                     return false;
@@ -824,7 +860,7 @@ public final class NPatchRemoteClient {
             public void apply() {
                 PreferenceDiff diff = buildDiff();
                 if (diff != null) {
-                    write(diff, true, 0);
+                    write(diff, null);
                 }
             }
 
