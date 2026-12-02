@@ -13,6 +13,7 @@ import android.os.RemoteException;
 
 import java.io.FileNotFoundException;
 import java.io.Serializable;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -22,6 +23,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -275,19 +277,24 @@ public final class NPatchRemoteClient {
     }
 
     public SharedPreferences getRemotePreferences(String group) {
-        return preferences.computeIfAbsent(
-                group,
-                key -> new RemotePreferences(context, service, modulePackageName, authority, key)
-        );
+        RemotePreferences remote = preferenceGroup(group);
+        remote.ensureLoaded();
+        return remote;
     }
 
     public void deleteRemotePreferences(String group) throws RemoteException {
-        service.deleteRemotePreferences(group);
-        RemotePreferences cached = preferences.remove(group);
-        if (cached != null) {
-            cached.close();
-            cached.replaceWithEmpty();
+        preferenceGroup(group).delete();
+    }
+
+    private RemotePreferences preferenceGroup(String group) {
+        if (group.isEmpty() || group.equals(".") || group.equals("..")
+                || group.indexOf('/') >= 0 || group.indexOf('\\') >= 0) {
+            throw new IllegalArgumentException("Invalid preference group");
         }
+        return preferences.computeIfAbsent(
+                group.replaceAll("[^A-Za-z0-9_.-]", "_"),
+                key -> new RemotePreferences(context, service, modulePackageName, authority, key)
+        );
     }
 
     public String[] listRemoteFiles() throws RemoteException {
@@ -369,12 +376,14 @@ public final class NPatchRemoteClient {
     }
 
     private static final class RemotePreferences implements SharedPreferences {
+        private static final long IPC_WAIT_NANOS = TimeUnit.SECONDS.toNanos(3);
         private static final ExecutorService EXECUTOR =
-                Executors.newSingleThreadExecutor(runnable -> {
+                Executors.newFixedThreadPool(2, runnable -> {
                     Thread thread = new Thread(runnable, "NPatch-RemoteApi");
                     thread.setDaemon(true);
                     return thread;
                 });
+        private static final Handler MAIN_HANDLER = new Handler(Looper.getMainLooper());
 
         private final Context context;
         private final IXposedService service;
@@ -383,9 +392,14 @@ public final class NPatchRemoteClient {
         private final ContentObserver observer;
         private final Set<OnSharedPreferenceChangeListener> listeners =
                 Collections.newSetFromMap(new ConcurrentHashMap<>());
-        private volatile Map<String, Object> values;
+        private final ArrayDeque<PreferenceDiff> pendingApplies = new ArrayDeque<>();
+        private CompletableFuture<Void> tail = CompletableFuture.completedFuture(null);
+        private CompletableFuture<Void> initialLoad;
+        private boolean observing;
+        private boolean refreshQueued;
+        private Map<String, Object> confirmedValues = Collections.emptyMap();
+        private volatile Map<String, Object> values = Collections.emptyMap();
 
-        @SuppressWarnings("unchecked")
         RemotePreferences(
                 Context context,
                 IXposedService service,
@@ -396,79 +410,155 @@ public final class NPatchRemoteClient {
             this.context = context;
             this.service = service;
             this.group = group;
-            try {
-                Bundle result = service.requestRemotePreferences(group);
-                Serializable map = result == null ? null : result.getSerializable("map");
-                if (map instanceof Map<?, ?>) {
-                    values = immutableCopy((Map<String, Object>) map);
-                } else {
-                    values = Collections.emptyMap();
+            prefUri = Uri.parse("content://" + authority + "/pref/" + modulePackageName + "/" + group);
+            observer = new ContentObserver(MAIN_HANDLER) {
+                @Override
+                public void onChange(boolean selfChange, Uri uri) {
+                    reloadFromRemoteAsync();
                 }
+
+                @Override
+                public void onChange(boolean selfChange) {
+                    reloadFromRemoteAsync();
+                }
+            };
+        }
+
+        private void ensureLoaded() {
+            long deadline = System.nanoTime() + IPC_WAIT_NANOS;
+            CompletableFuture<Void> task;
+            synchronized (this) {
+                if (initialLoad == null || initialLoad.isCompletedExceptionally()) {
+                    initialLoad = enqueue(() -> {
+                        if (!observing) {
+                            try {
+                                context.getContentResolver().registerContentObserver(prefUri, false, observer);
+                                observing = true;
+                            } catch (RuntimeException ignored) {
+                            }
+                        }
+                        try {
+                            reloadFromRemote();
+                        } catch (RemoteException | RuntimeException failure) {
+                            close();
+                            throw failure;
+                        }
+                    });
+                }
+                task = initialLoad;
+            }
+            try {
+                await(task, deadline);
             } catch (RemoteException exception) {
                 throw new IllegalStateException("Cannot read NPatch remote preferences", exception);
             }
+        }
 
-            if (context != null && modulePackageName != null && authority != null) {
-                this.prefUri = Uri.parse("content://" + authority + "/pref/" + modulePackageName + "/" + group);
-                this.observer = new ContentObserver(new Handler(Looper.getMainLooper())) {
-                    @Override
-                    public void onChange(boolean selfChange) {
-                        onChange(selfChange, null);
-                    }
-
-                    @Override
-                    public void onChange(boolean selfChange, Uri uri) {
-                        reloadFromRemoteAsync();
-                    }
-                };
-                try {
-                    context.getContentResolver().registerContentObserver(prefUri, false, observer);
-                } catch (Throwable ignored) {
-                }
-            } else {
-                this.prefUri = null;
-                this.observer = null;
+        private void close() {
+            if (!observing) {
+                return;
+            }
+            observing = false;
+            try {
+                context.getContentResolver().unregisterContentObserver(observer);
+            } catch (RuntimeException ignored) {
             }
         }
 
-        void close() {
-            if (context != null && observer != null) {
-                try {
-                    context.getContentResolver().unregisterContentObserver(observer);
-                } catch (Throwable ignored) {
-                }
+        private void delete() throws RemoteException {
+            long deadline = System.nanoTime() + IPC_WAIT_NANOS;
+            CompletableFuture<Void> task;
+            synchronized (this) {
+                task = enqueue(() -> {
+                    requireTime(deadline);
+                    try {
+                        service.deleteRemotePreferences(group);
+                    } catch (IllegalStateException exception) {
+                        throw remoteWriteFailure(exception);
+                    }
+                    synchronized (this) {
+                        initialLoad = null;
+                        confirmedValues = Collections.emptyMap();
+                        showProjectedValues();
+                    }
+                });
             }
+            await(task, deadline);
+        }
+
+        private static RemoteException remoteWriteFailure(IllegalStateException exception) {
+            RemoteException failure = new RemoteException(exception.getMessage());
+            failure.initCause(exception);
+            return failure;
+        }
+
+        private synchronized void reloadFromRemoteAsync() {
+            if (refreshQueued) {
+                return;
+            }
+            refreshQueued = true;
+            enqueue(() -> {
+                synchronized (this) {
+                    refreshQueued = false;
+                }
+                reloadFromRemote();
+            });
         }
 
         @SuppressWarnings("unchecked")
-        private void reloadFromRemoteAsync() {
-            EXECUTOR.execute(() -> {
-                try {
-                    Bundle result = service.requestRemotePreferences(group);
-                    Serializable map = result == null ? null : result.getSerializable("map");
-                    Map<String, Object> newValues = (map instanceof Map<?, ?>)
-                            ? immutableCopy((Map<String, Object>) map)
-                            : Collections.emptyMap();
+        private void reloadFromRemote() throws RemoteException {
+            Bundle result = service.requestRemotePreferences(group);
+            Serializable map = result == null ? null : result.getSerializable("map");
+            synchronized (this) {
+                confirmedValues = map instanceof Map<?, ?>
+                        ? immutableCopy((Map<String, Object>) map)
+                        : Collections.emptyMap();
+                showProjectedValues();
+            }
+        }
 
-                    Set<String> changed = new HashSet<>();
-                    synchronized (this) {
-                        Map<String, Object> oldValues = values;
-                        for (Map.Entry<String, Object> entry : newValues.entrySet()) {
-                            if (!Objects.equals(oldValues.get(entry.getKey()), entry.getValue())) {
-                                changed.add(entry.getKey());
-                            }
-                        }
-                        for (String oldKey : oldValues.keySet()) {
-                            if (!newValues.containsKey(oldKey)) {
-                                changed.add(oldKey);
-                            }
-                        }
-                        values = newValues;
-                    }
-                    notifyListeners(changed);
-                } catch (RemoteException ignored) {
+        @FunctionalInterface
+        private interface RemoteOperation {
+            void run() throws RemoteException;
+        }
+
+        // Enqueue under the group lock so publication and the remote execution order agree.
+        private CompletableFuture<Void> enqueue(RemoteOperation operation) {
+            CompletableFuture<Void> next = tail.thenRunAsync(() -> {
+                try {
+                    operation.run();
+                } catch (RemoteException exception) {
+                    throw new CompletionException(exception);
                 }
-            });
+            }, EXECUTOR);
+            tail = next.handle((ignored, failure) -> null);
+            return next;
+        }
+
+        private static void requireTime(long deadline) throws RemoteException {
+            if (deadline - System.nanoTime() <= 0) {
+                throw new RemoteException("NPatch remote preferences timed out before sending");
+            }
+        }
+
+        private static void await(CompletableFuture<Void> task, long deadline) throws RemoteException {
+            try {
+                task.get(Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
+            } catch (InterruptedException exception) {
+                Thread.currentThread().interrupt();
+                throw new RemoteException("NPatch remote preferences wait interrupted");
+            } catch (TimeoutException exception) {
+                throw new RemoteException("NPatch remote preferences timed out");
+            } catch (ExecutionException exception) {
+                Throwable cause = exception.getCause();
+                if (cause instanceof RemoteException) {
+                    throw (RemoteException) cause;
+                }
+                if (cause instanceof RuntimeException) {
+                    throw (RuntimeException) cause;
+                }
+                throw new CompletionException(cause);
+            }
         }
 
         @Override
@@ -543,62 +633,77 @@ public final class NPatchRemoteClient {
             }
         }
 
-        private void applyDiff(Bundle diff) {
-            Set<String> changed = new HashSet<>();
-            synchronized (this) {
+        private synchronized CompletableFuture<Void> write(PreferenceDiff diff, boolean optimistic, long deadline) {
+            if (diff == null) {
+                return tail;
+            }
+            CompletableFuture<Void> task = enqueue(() -> {
+                if (!optimistic) {
+                    requireTime(deadline);
+                }
+                writeToRemote(diff, optimistic);
+            });
+            if (optimistic) {
+                pendingApplies.addLast(diff);
                 Map<String, Object> updated = new HashMap<>(values);
-                if (diff.getBoolean("clear", false)) {
-                    changed.addAll(updated.keySet());
-                    updated.clear();
-                }
-
-                Serializable deletes = diff.getSerializable("delete");
-                if (deletes instanceof Set<?>) {
-                    for (Object item : (Set<?>) deletes) {
-                        if (item instanceof String && updated.containsKey(item)) {
-                            updated.remove(item);
-                            changed.add((String) item);
-                        }
-                    }
-                }
-
-                Serializable puts = diff.getSerializable("put");
-                if (puts instanceof Map<?, ?>) {
-                    for (Map.Entry<?, ?> entry : ((Map<?, ?>) puts).entrySet()) {
-                        if (!(entry.getKey() instanceof String) || entry.getValue() == null) {
-                            continue;
-                        }
-                        String key = (String) entry.getKey();
-                        if (!Objects.equals(updated.put(key, entry.getValue()), entry.getValue())) {
-                            changed.add(key);
-                        }
-                    }
-                }
-                values = immutableCopy(updated);
+                diff.applyTo(updated);
+                showValues(updated);
             }
-            notifyListeners(changed);
+            return task;
         }
 
-        private void replaceWithEmpty() {
-            Set<String> changed;
-            synchronized (this) {
-                changed = new HashSet<>(values.keySet());
-                values = Collections.emptyMap();
+        private void writeToRemote(PreferenceDiff diff, boolean optimistic) throws RemoteException {
+            boolean acknowledged = false;
+            try {
+                service.updateRemotePreferences(group, diff.toBundle());
+                acknowledged = true;
+            } catch (IllegalStateException exception) {
+                throw remoteWriteFailure(exception);
+            } finally {
+                synchronized (this) {
+                    if (optimistic) {
+                        pendingApplies.removeFirst();
+                    }
+                    if (acknowledged) {
+                        Map<String, Object> updated = new HashMap<>(confirmedValues);
+                        diff.applyTo(updated);
+                        confirmedValues = updated;
+                    }
+                    if (!optimistic || !acknowledged) {
+                        showProjectedValues();
+                    }
+                }
             }
-            notifyListeners(changed);
         }
 
-        private void notifyListeners(Set<String> changed) {
+        private void showProjectedValues() {
+            Map<String, Object> projected = new HashMap<>(confirmedValues);
+            for (PreferenceDiff diff : pendingApplies) {
+                diff.applyTo(projected);
+            }
+            showValues(projected);
+        }
+
+        private void showValues(Map<String, Object> updated) {
+            Map<String, Object> previous = values;
+            values = immutableCopy(updated);
+            if (listeners.isEmpty()) {
+                return;
+            }
+            Set<String> changed = new HashSet<>(previous.keySet());
+            changed.addAll(updated.keySet());
+            changed.removeIf(key -> Objects.equals(previous.get(key), updated.get(key)));
             if (changed.isEmpty()) {
                 return;
             }
-            List<OnSharedPreferenceChangeListener> snapshot =
-                    new ArrayList<>(listeners);
-            for (String key : changed) {
-                for (OnSharedPreferenceChangeListener listener : snapshot) {
-                    listener.onSharedPreferenceChanged(this, key);
+            List<OnSharedPreferenceChangeListener> snapshot = new ArrayList<>(listeners);
+            MAIN_HANDLER.post(() -> {
+                for (String key : changed) {
+                    for (OnSharedPreferenceChangeListener listener : snapshot) {
+                        listener.onSharedPreferenceChanged(this, key);
+                    }
                 }
-            }
+            });
         }
 
         private static Map<String, Object> immutableCopy(Map<String, Object> source) {
@@ -611,6 +716,40 @@ public final class NPatchRemoteClient {
                 }
             });
             return Collections.unmodifiableMap(copy);
+        }
+
+        private static final class PreferenceDiff {
+            private final boolean clear;
+            private final HashSet<String> deletes;
+            private final HashMap<String, Object> puts;
+
+            PreferenceDiff(boolean clear, Set<String> deletes, Map<String, Object> puts) {
+                this.clear = clear;
+                this.deletes = new HashSet<>(deletes);
+                this.puts = new HashMap<>(puts);
+            }
+
+            void applyTo(Map<String, Object> target) {
+                if (clear) {
+                    target.clear();
+                }
+                for (String key : deletes) {
+                    target.remove(key);
+                }
+                puts.forEach((key, value) -> {
+                    if (key != null) {
+                        target.put(key, value);
+                    }
+                });
+            }
+
+            Bundle toBundle() {
+                Bundle diff = new Bundle();
+                diff.putBoolean("clear", clear);
+                diff.putSerializable("delete", deletes);
+                diff.putSerializable("put", puts);
+                return diff;
+            }
         }
 
         private final class RemoteEditor implements Editor {
@@ -667,20 +806,14 @@ public final class NPatchRemoteClient {
             @Override
             public Editor clear() {
                 clear = true;
-                puts.clear();
-                deletes.clear();
                 return this;
             }
 
             @Override
             public boolean commit() {
-                Bundle diff = buildDiff();
-                if (diff == null) {
-                    return true;
-                }
+                long deadline = System.nanoTime() + IPC_WAIT_NANOS;
                 try {
-                    service.updateRemotePreferences(group, diff);
-                    applyDiff(diff);
+                    await(write(buildDiff(), false, deadline), deadline);
                     return true;
                 } catch (RemoteException exception) {
                     return false;
@@ -689,29 +822,17 @@ public final class NPatchRemoteClient {
 
             @Override
             public void apply() {
-                Bundle diff = buildDiff();
-                if (diff == null) {
-                    return;
+                PreferenceDiff diff = buildDiff();
+                if (diff != null) {
+                    write(diff, true, 0);
                 }
-                applyDiff(diff);
-                EXECUTOR.execute(() -> {
-                    try {
-                        service.updateRemotePreferences(group, diff);
-                    } catch (RemoteException ignored) {
-                        // SharedPreferences.apply() cannot report asynchronous persistence errors.
-                    }
-                });
             }
 
-            private Bundle buildDiff() {
+            private PreferenceDiff buildDiff() {
                 if (!clear && deletes.isEmpty() && puts.isEmpty()) {
                     return null;
                 }
-                Bundle diff = new Bundle();
-                diff.putBoolean("clear", clear);
-                diff.putSerializable("delete", new HashSet<>(deletes));
-                diff.putSerializable("put", new HashMap<>(puts));
-                return diff;
+                return new PreferenceDiff(clear, deletes, puts);
             }
         }
     }
