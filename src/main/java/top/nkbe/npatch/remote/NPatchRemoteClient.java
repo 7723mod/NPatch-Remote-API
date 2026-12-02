@@ -3,6 +3,7 @@ package top.nkbe.npatch.remote;
 import android.content.Context;
 import android.content.ContentResolver;
 import android.content.SharedPreferences;
+import android.content.pm.ApplicationInfo;
 import android.database.ContentObserver;
 import android.net.Uri;
 import android.os.Handler;
@@ -102,7 +103,11 @@ public final class NPatchRemoteClient {
             throw new IllegalArgumentException("authority is empty");
         }
         Context application = context.getApplicationContext();
-        String key = context.getApplicationInfo().uid + ":" + authority + ":" + modulePackageName;
+        ApplicationInfo info = context.getApplicationInfo();
+        if (info == null) {
+            throw new IllegalArgumentException("context has no application info");
+        }
+        String key = info.uid + ":" + authority + ":" + modulePackageName;
         return CLIENT_CACHE.get(key, ignored ->
                 new NPatchRemoteClient(application == null ? context : application, modulePackageName, authority));
     }
@@ -292,7 +297,7 @@ public final class NPatchRemoteClient {
 
     private RemotePreferences preferenceGroup(String group) {
         GroupObserver.releaseCollected();
-        if (group.isEmpty() || group.equals(".") || group.equals("..")
+        if (group == null || group.isEmpty() || group.equals(".") || group.equals("..")
                 || group.indexOf('/') >= 0 || group.indexOf('\\') >= 0) {
             throw new IllegalArgumentException("Invalid preference group");
         }
@@ -440,6 +445,7 @@ public final class NPatchRemoteClient {
         private void ensureLoaded() {
             long deadline = RemoteManagerConnection.deadline();
             if (hasSnapshot && connection.current() == null) {
+                // Serve the last published snapshot while the connection is restored in the background.
                 connection.open(deadline);
                 return;
             }
@@ -601,10 +607,10 @@ public final class NPatchRemoteClient {
                     }
                     confirmedValues = snapshot;
                     snapshotService = service;
-                    hasSnapshot = true;
                     refreshNeeded = false;
                 }
                 showProjectedValues();
+                hasSnapshot = true;
             }
         }
 

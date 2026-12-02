@@ -181,13 +181,19 @@ final class RemoteManagerConnection {
                 } catch (RemoteException | RuntimeException exception) {
                     failure = exception;
                 }
+                // The Provider returned; a timed-out call still inside the Provider keeps its slot.
+                retire(attempt);
             }
         }
         if (failure == null) {
             try {
                 connected.accept(candidate);
             } finally {
-                attempt.complete(candidate);
+                if (isCurrent(candidate)) {
+                    attempt.complete(candidate);
+                } else {
+                    attempt.completeExceptionally(new RemoteException("NPatch remote service disconnected during connection"));
+                }
             }
         } else {
             attempt.completeExceptionally(failure);
