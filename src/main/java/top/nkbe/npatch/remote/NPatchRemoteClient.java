@@ -1,6 +1,7 @@
 package top.nkbe.npatch.remote;
 
 import android.content.Context;
+import android.content.ContentResolver;
 import android.content.SharedPreferences;
 import android.database.ContentObserver;
 import android.net.Uri;
@@ -12,6 +13,8 @@ import android.os.RemoteException;
 
 import java.io.FileNotFoundException;
 import java.io.Serializable;
+import java.lang.ref.ReferenceQueue;
+import java.lang.ref.WeakReference;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -52,13 +55,13 @@ public final class NPatchRemoteClient {
      * Corresponds to NPatch v1.0.7 which introduced the Remote API provider.
      */
     public static final long MIN_MANAGER_VERSION = 10700;
-    private static final Map<String, NPatchRemoteClient> CLIENT_CACHE = new ConcurrentHashMap<>();
+    private static final WeakValueCache<NPatchRemoteClient> CLIENT_CACHE = new WeakValueCache<>();
 
     private final Context context;
     private final String modulePackageName;
     private final String authority;
     private final RemoteManagerConnection connection;
-    private final Map<String, RemotePreferences> preferences = new ConcurrentHashMap<>();
+    private final WeakValueCache<RemotePreferences> preferences = new WeakValueCache<>();
 
     private NPatchRemoteClient(
             Context context,
@@ -69,7 +72,7 @@ public final class NPatchRemoteClient {
         this.modulePackageName = modulePackageName;
         this.authority = authority;
         this.connection = new RemoteManagerConnection(context, modulePackageName, authority,
-                service -> preferences.values().forEach(group -> group.load(service)),
+                service -> preferences.values().forEach(group -> group.restore(service)),
                 service -> preferences.values().forEach(group -> group.disconnect(service)));
     }
 
@@ -100,7 +103,7 @@ public final class NPatchRemoteClient {
         }
         Context application = context.getApplicationContext();
         String key = context.getApplicationInfo().uid + ":" + authority + ":" + modulePackageName;
-        return CLIENT_CACHE.computeIfAbsent(key, ignored ->
+        return CLIENT_CACHE.get(key, ignored ->
                 new NPatchRemoteClient(application == null ? context : application, modulePackageName, authority));
     }
 
@@ -169,8 +172,7 @@ public final class NPatchRemoteClient {
     }
 
     private CompletableFuture<NPatchRemoteClient> checkConnection(long deadline) {
-        return connection.open(deadline).thenCompose(service -> RemoteManagerConnection.submit(() -> {
-            long version = service.getFrameworkVersionCode();
+        return connection.open(deadline).thenCompose(service -> connection.version(service, deadline).thenApply(version -> {
             if (!connection.isCurrent(service)) {
                 throw new IllegalStateException("NPatch remote service disconnected during version check");
             }
@@ -178,7 +180,7 @@ public final class NPatchRemoteClient {
                 throw new IncompatibleManagerException(version, MIN_MANAGER_VERSION);
             }
             return this;
-        }, deadline));
+        }));
     }
 
     private static CompletableFuture<NPatchRemoteClient> failedConnection(RuntimeException failure) {
@@ -289,13 +291,14 @@ public final class NPatchRemoteClient {
     }
 
     private RemotePreferences preferenceGroup(String group) {
+        GroupObserver.releaseCollected();
         if (group.isEmpty() || group.equals(".") || group.equals("..")
                 || group.indexOf('/') >= 0 || group.indexOf('\\') >= 0) {
             throw new IllegalArgumentException("Invalid preference group");
         }
-        return preferences.computeIfAbsent(
+        return preferences.get(
                 group.replaceAll("[^A-Za-z0-9_.-]", "_"),
-                key -> new RemotePreferences(context, connection, modulePackageName, authority, key)
+                key -> new RemotePreferences(this, key)
         );
     }
 
@@ -342,14 +345,70 @@ public final class NPatchRemoteClient {
         }
     }
 
+    private static final class GroupObserver extends ContentObserver {
+        private static final ReferenceQueue<RemotePreferences> COLLECTED = new ReferenceQueue<>();
+        private static final class Owner extends WeakReference<RemotePreferences> {
+            final GroupObserver observer;
+
+            Owner(RemotePreferences group, GroupObserver observer) {
+                super(group, COLLECTED);
+                this.observer = observer;
+            }
+        }
+
+        private final Owner owner;
+        private final ContentResolver resolver;
+        private boolean released;
+
+        GroupObserver(RemotePreferences group) {
+            super(RemotePreferences.MAIN_HANDLER);
+            owner = new Owner(group, this);
+            resolver = group.context.getContentResolver();
+        }
+
+        @Override
+        public void onChange(boolean selfChange) {
+            RemotePreferences group = owner.get();
+            if (group != null) {
+                group.changed(this);
+            } else {
+                RemotePreferences.EXECUTOR.execute(this::release);
+            }
+        }
+
+        synchronized void release() {
+            if (released) return;
+            released = true;
+            owner.clear();
+            try {
+                resolver.unregisterContentObserver(this);
+            } catch (RuntimeException ignored) {
+            }
+        }
+
+        static void releaseCollected() {
+            Owner first = (Owner) COLLECTED.poll();
+            if (first != null) {
+                RemotePreferences.EXECUTOR.execute(() -> {
+                    Owner dead = first;
+                    do {
+                        dead.observer.release();
+                    } while ((dead = (Owner) COLLECTED.poll()) != null);
+                });
+            }
+        }
+    }
+
     private static final class RemotePreferences implements SharedPreferences {
+        private static final int APPLY_BATCH_WINDOW = 16;
         private static final ExecutorService EXECUTOR =
-                Executors.newFixedThreadPool(2, runnable -> {
+                Executors.newFixedThreadPool(3, runnable -> {
                     Thread thread = new Thread(runnable, "NPatch-RemoteApi");
                     thread.setDaemon(true);
                     return thread;
                 });
         private static final Handler MAIN_HANDLER = new Handler(Looper.getMainLooper());
+        private static final Set<RemotePreferences> listeningGroups = ConcurrentHashMap.newKeySet();
 
         private final Context context;
         private final RemoteManagerConnection connection;
@@ -357,37 +416,49 @@ public final class NPatchRemoteClient {
         private final Uri prefUri;
         private final Set<OnSharedPreferenceChangeListener> listeners =
                 Collections.newSetFromMap(new ConcurrentHashMap<>());
-        private final ArrayDeque<PreferenceDiff> pendingApplies = new ArrayDeque<>();
+        private final ArrayDeque<PendingApply> pendingApplies = new ArrayDeque<>();
+        private PendingApply mergeableApply;
         private CompletableFuture<Void> tail = CompletableFuture.completedFuture(null);
         private CompletableFuture<Void> initialLoad;
         private IXposedService initialService;
+        private IXposedService snapshotService;
+        private volatile boolean hasSnapshot;
+        private boolean refreshNeeded;
         private volatile IXposedService observedService;
-        private ContentObserver observer;
+        private volatile GroupObserver observer;
         private boolean refreshQueued;
         private Map<String, Object> confirmedValues = Collections.emptyMap();
         private volatile Map<String, Object> values = Collections.emptyMap();
 
-        RemotePreferences(
-                Context context,
-                RemoteManagerConnection connection,
-                String modulePackageName,
-                String authority,
-                String group
-        ) {
-            this.context = context;
-            this.connection = connection;
+        RemotePreferences(NPatchRemoteClient client, String group) {
+            this.context = client.context;
+            this.connection = client.connection;
             this.group = group;
-            prefUri = Uri.parse("content://" + authority + "/pref/" + modulePackageName + "/" + group);
+            prefUri = Uri.parse("content://" + client.authority + "/pref/" + client.modulePackageName + "/" + group);
         }
 
         private void ensureLoaded() {
             long deadline = RemoteManagerConnection.deadline();
+            if (hasSnapshot && connection.current() == null) {
+                connection.open(deadline);
+                return;
+            }
             try {
                 IXposedService service = requireService(connection, deadline);
                 await(load(service), deadline, null);
             } catch (RemoteException exception) {
                 throw new IllegalStateException("Cannot read NPatch remote preferences", exception);
             }
+        }
+
+        private synchronized void restore(IXposedService service) {
+            if (hasSnapshot) {
+                load(service);
+            }
+        }
+
+        private synchronized boolean needsSnapshot(IXposedService service) {
+            return snapshotService != service || refreshNeeded || observedService != service;
         }
 
         private synchronized CompletableFuture<Void> load(IXposedService service) {
@@ -397,14 +468,20 @@ public final class NPatchRemoteClient {
                 return failed;
             }
             if (initialService != service || initialLoad == null || initialLoad.isCompletedExceptionally()
-                    || (initialLoad.isDone() && observedService != service)) {
+                    || (initialLoad.isDone() && needsSnapshot(service))) {
                 initialService = service;
-                initialLoad = enqueue(() -> reloadFromRemote(service));
+                initialLoad = enqueue(() -> {
+                    if (needsSnapshot(service)) reloadFromRemote(service);
+                });
             }
             return initialLoad;
         }
 
         private synchronized void disconnect(IXposedService service) {
+            discardQueuedApplies(service);
+            if (snapshotService == service) {
+                snapshotService = null;
+            }
             if (initialService == service) {
                 initialService = null;
                 initialLoad = null;
@@ -421,17 +498,7 @@ public final class NPatchRemoteClient {
                 return;
             }
             closeObserver();
-            ContentObserver candidate = new ContentObserver(MAIN_HANDLER) {
-                @Override
-                public void onChange(boolean selfChange, Uri uri) {
-                    reloadFromRemoteAsync(service);
-                }
-
-                @Override
-                public void onChange(boolean selfChange) {
-                    reloadFromRemoteAsync(service);
-                }
-            };
+            GroupObserver candidate = new GroupObserver(this);
             try {
                 context.getContentResolver().registerContentObserver(prefUri, false, candidate);
                 observer = candidate;
@@ -440,17 +507,20 @@ public final class NPatchRemoteClient {
             }
         }
 
+        private synchronized void changed(GroupObserver source) {
+            if (source == observer) {
+                reloadFromRemoteAsync(observedService);
+            }
+        }
+
         private void closeObserver() {
             if (observer == null) {
                 return;
             }
-            try {
-                context.getContentResolver().unregisterContentObserver(observer);
-            } catch (RuntimeException ignored) {
-            } finally {
-                observer = null;
-                observedService = null;
-            }
+            GroupObserver old = observer;
+            observer = null;
+            observedService = null;
+            old.release();
         }
 
         private void delete() throws RemoteException {
@@ -476,6 +546,7 @@ public final class NPatchRemoteClient {
                             initialLoad = null;
                         }
                         confirmedValues = Collections.emptyMap();
+                        snapshotService = null;
                         showProjectedValues();
                     }
                 });
@@ -507,16 +578,32 @@ public final class NPatchRemoteClient {
             if (!connection.isCurrent(service)) {
                 throw new RemoteException("NPatch remote service disconnected before reading");
             }
-            observe(service);
-            Bundle result = service.requestRemotePreferences(group);
-            Serializable map = result == null ? null : result.getSerializable("map");
             synchronized (this) {
-                if (!connection.isCurrent(service)) {
-                    throw new RemoteException("NPatch remote service disconnected during reading");
+                refreshNeeded = true;
+            }
+            observe(service);
+            Map<String, Object> snapshot;
+            try {
+                Bundle result = service.requestRemotePreferences(group);
+                Serializable map = result == null ? null : result.getSerializable("map");
+                if (!(map instanceof Map<?, ?>)) {
+                    throw new RemoteException("NPatch remote preferences returned an invalid snapshot");
                 }
-                confirmedValues = map instanceof Map<?, ?>
-                        ? immutableCopy((Map<String, Object>) map)
-                        : Collections.emptyMap();
+                snapshot = immutableCopy((Map<String, Object>) map);
+            } catch (RemoteException | RuntimeException failure) {
+                if (!hasSnapshot) closeObserver();
+                throw failure;
+            }
+            synchronized (this) {
+                synchronized (connection) {
+                    if (!connection.isCurrent(service)) {
+                        throw new RemoteException("NPatch remote service disconnected during reading");
+                    }
+                    confirmedValues = snapshot;
+                    snapshotService = service;
+                    hasSnapshot = true;
+                    refreshNeeded = false;
+                }
                 showProjectedValues();
             }
         }
@@ -528,6 +615,7 @@ public final class NPatchRemoteClient {
 
         // Enqueue under the group lock so publication and the remote execution order agree.
         private CompletableFuture<Void> enqueue(RemoteOperation operation) {
+            mergeableApply = null;
             CompletableFuture<Void> next = tail.thenRunAsync(() -> {
                 try {
                     operation.run();
@@ -550,14 +638,20 @@ public final class NPatchRemoteClient {
             if (!optimistic || queuedOn == null) {
                 requireTime(deadline);
             }
-            if (queuedOn != null) {
-                if (!connection.isCurrent(queuedOn)) {
+            IXposedService service = queuedOn;
+            if (service != null) {
+                if (!connection.isCurrent(service)) {
                     throw new RemoteException("NPatch remote service disconnected before writing");
                 }
-                return queuedOn;
+            } else {
+                service = requireService(connection, deadline);
+                requireTime(deadline);
             }
-            IXposedService service = requireService(connection, deadline);
-            requireTime(deadline);
+            boolean needsBaseline;
+            synchronized (this) {
+                needsBaseline = hasSnapshot && snapshotService != service;
+            }
+            if (needsBaseline) reloadFromRemote(service);
             return service;
         }
 
@@ -673,49 +767,113 @@ public final class NPatchRemoteClient {
         }
 
         @Override
-        public void registerOnSharedPreferenceChangeListener(
+        public synchronized void registerOnSharedPreferenceChangeListener(
                 OnSharedPreferenceChangeListener listener
         ) {
             if (listener != null) {
                 listeners.add(listener);
+                listeningGroups.add(this);
             }
         }
 
         @Override
-        public void unregisterOnSharedPreferenceChangeListener(
+        public synchronized void unregisterOnSharedPreferenceChangeListener(
                 OnSharedPreferenceChangeListener listener
         ) {
             if (listener != null) {
                 listeners.remove(listener);
+                if (listeners.isEmpty()) listeningGroups.remove(this);
+            }
+        }
+
+        private static final class PendingApply {
+            final IXposedService queuedOn;
+            PreferenceDiff diff;
+            boolean dispatched;
+            boolean cancelled;
+
+            PendingApply(IXposedService queuedOn, PreferenceDiff diff) {
+                this.queuedOn = queuedOn;
+                this.diff = diff;
             }
         }
 
         private synchronized CompletableFuture<Void> write(PreferenceDiff diff, WritePermit permit, long deadline) {
             if (diff == null) {
+                mergeableApply = null;
                 return tail;
             }
             IXposedService queuedOn = connection.current();
-            CompletableFuture<Void> task = enqueue(() -> writeToRemote(diff, permit, deadline, queuedOn));
-            if (permit == null) {
-                pendingApplies.addLast(diff);
-                Map<String, Object> updated = new HashMap<>(values);
-                diff.applyTo(updated);
-                showValues(updated);
+            if (permit != null) {
+                return enqueue(() -> writeToRemote(diff, permit, deadline, queuedOn, null));
             }
-            return task;
+
+            if (queuedOn == null || mergeableApply == null || mergeableApply.queuedOn != queuedOn
+                    || pendingApplies.size() < APPLY_BATCH_WINDOW || !mergeableApply.diff.mergeIfSmall(diff)) {
+                PendingApply apply = new PendingApply(queuedOn, diff);
+                pendingApplies.addLast(apply);
+                enqueue(() -> sendApply(apply, deadline));
+                mergeableApply = apply;
+            }
+
+            Map<String, Object> updated = new HashMap<>(values);
+            diff.applyTo(updated);
+            showValues(updated);
+            return tail;
+        }
+
+        private void sendApply(PendingApply apply, long deadline) throws RemoteException {
+            PreferenceDiff diff;
+            synchronized (this) {
+                if (apply.cancelled) {
+                    return;
+                }
+                if (mergeableApply == apply) {
+                    mergeableApply = null;
+                }
+                diff = apply.diff;
+            }
+            writeToRemote(diff, null, deadline, apply.queuedOn, apply);
+        }
+
+        private synchronized void discardQueuedApplies(IXposedService service) {
+            boolean discarded = pendingApplies.removeIf(apply -> {
+                if (apply.queuedOn != service || apply.dispatched) {
+                    return false;
+                }
+                apply.cancelled = true;
+                apply.diff = null;
+                if (mergeableApply == apply) {
+                    mergeableApply = null;
+                }
+                return true;
+            });
+            if (discarded) {
+                showProjectedValues();
+            }
         }
 
         private void writeToRemote(PreferenceDiff diff, WritePermit permit, long deadline,
-                                   IXposedService queuedOn) throws RemoteException {
-            boolean optimistic = permit == null;
+                                   IXposedService queuedOn, PendingApply apply) throws RemoteException {
             IXposedService service = null;
             boolean acknowledged = false;
             boolean dispatched = false;
             try {
-                service = writeService(queuedOn, deadline, optimistic);
+                service = writeService(queuedOn, deadline, apply != null);
                 Bundle request = diff.toBundle();
                 if (permit != null) {
                     permit.beginDispatch();
+                } else {
+                    synchronized (this) {
+                        if (apply.cancelled) {
+                            return;
+                        }
+                        if (!connection.isCurrent(service)) {
+                            throw new RemoteException("NPatch remote service disconnected before writing");
+                        }
+                        if (queuedOn == null) requireTime(deadline);
+                        apply.dispatched = true;
+                    }
                 }
                 dispatched = true;
                 service.updateRemotePreferences(group, request);
@@ -725,11 +883,13 @@ public final class NPatchRemoteClient {
             } catch (RemoteException exception) {
                 if (dispatched) {
                     reloadFromRemoteAsync(service);
+                } else if (apply != null && queuedOn != null && !connection.isCurrent(queuedOn)) {
+                    discardQueuedApplies(queuedOn);
                 }
                 throw exception;
             } finally {
                 synchronized (this) {
-                    if (optimistic) {
+                    if (apply != null && !apply.cancelled) {
                         pendingApplies.removeFirst();
                     }
                     if (acknowledged) {
@@ -737,7 +897,7 @@ public final class NPatchRemoteClient {
                         diff.applyTo(updated);
                         confirmedValues = updated;
                     }
-                    if (!optimistic || !acknowledged) {
+                    if (apply == null || (!acknowledged && !apply.cancelled)) {
                         showProjectedValues();
                     }
                 }
@@ -746,8 +906,8 @@ public final class NPatchRemoteClient {
 
         private void showProjectedValues() {
             Map<String, Object> projected = new HashMap<>(confirmedValues);
-            for (PreferenceDiff diff : pendingApplies) {
-                diff.applyTo(projected);
+            for (PendingApply apply : pendingApplies) {
+                apply.diff.applyTo(projected);
             }
             showValues(projected);
         }
@@ -787,7 +947,10 @@ public final class NPatchRemoteClient {
         }
 
         private static final class PreferenceDiff {
-            private final boolean clear;
+            // Leave room for Java serialization and the process-wide Binder buffer.
+            private static final long MAX_MERGED_UNITS = 16 * 1024;
+
+            private boolean clear;
             private final HashSet<String> deletes;
             private final HashMap<String, Object> puts;
 
@@ -809,6 +972,68 @@ public final class NPatchRemoteClient {
                         target.put(key, value);
                     }
                 });
+            }
+
+            boolean mergeIfSmall(PreferenceDiff later) {
+                long units = later.compactionUnits();
+                if (units > MAX_MERGED_UNITS || (!later.clear && compactionUnits() + units > MAX_MERGED_UNITS)) {
+                    return false;
+                }
+                if (later.clear) {
+                    clear = true;
+                    deletes.clear();
+                    puts.clear();
+                }
+                for (String key : later.deletes) {
+                    puts.remove(key);
+                    deletes.add(key);
+                }
+                later.puts.forEach((key, value) -> {
+                    deletes.remove(key);
+                    puts.put(key, value);
+                });
+                return true;
+            }
+
+            private long compactionUnits() {
+                long result = 128;
+                for (String key : deletes) {
+                    result += stringUnits(key);
+                    if (result > MAX_MERGED_UNITS) {
+                        return result;
+                    }
+                }
+                for (Map.Entry<String, Object> entry : puts.entrySet()) {
+                    result += stringUnits(entry.getKey());
+                    Object value = entry.getValue();
+                    if (value instanceof String) {
+                        result += stringUnits((String) value);
+                    } else if (value instanceof Set<?>) {
+                        result += 64;
+                        for (Object item : (Set<?>) value) {
+                            if (item != null && !(item instanceof String)) {
+                                return MAX_MERGED_UNITS + 1;
+                            }
+                            result += stringUnits((String) item);
+                            if (result > MAX_MERGED_UNITS) {
+                                return result;
+                            }
+                        }
+                    } else if (value instanceof Boolean || value instanceof Integer
+                            || value instanceof Long || value instanceof Float) {
+                        result += 64;
+                    } else {
+                        return MAX_MERGED_UNITS + 1;
+                    }
+                    if (result > MAX_MERGED_UNITS) {
+                        return result;
+                    }
+                }
+                return result;
+            }
+
+            private static long stringUnits(String text) {
+                return 32 + (text == null ? 0 : 3L * text.length());
             }
 
             Bundle toBundle() {

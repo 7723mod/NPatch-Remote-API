@@ -41,6 +41,20 @@ final class RemoteManagerConnection {
     private final Consumer<IXposedService> disconnected;
     private volatile IXposedService service;
     private CompletableFuture<IXposedService> opening;
+    private Long cachedVersion;
+    private VersionQuery versioning;
+
+    private static final class VersionQuery {
+        final IXposedService service;
+        final long deadline;
+        final CompletableFuture<Long> result = new CompletableFuture<>();
+        volatile boolean callReturned;
+
+        VersionQuery(IXposedService service, long deadline) {
+            this.service = service;
+            this.deadline = deadline;
+        }
+    }
 
     RemoteManagerConnection(Context context, String modulePackageName, String authority,
                             Consumer<IXposedService> connected, Consumer<IXposedService> disconnected) {
@@ -63,6 +77,9 @@ final class RemoteManagerConnection {
     CompletableFuture<IXposedService> open(long deadline) {
         CompletableFuture<IXposedService> attempt;
         synchronized (this) {
+            if (expired(deadline)) {
+                return failed(timeoutFailure());
+            }
             IXposedService candidate = current();
             if (candidate != null) {
                 return CompletableFuture.completedFuture(candidate);
@@ -79,18 +96,89 @@ final class RemoteManagerConnection {
         return attempt;
     }
 
+    CompletableFuture<Long> version(IXposedService candidate, long deadline) {
+        VersionQuery query;
+        boolean start;
+        synchronized (this) {
+            if (expired(deadline)) {
+                return failed(timeoutFailure());
+            }
+            if (!isCurrent(candidate)) {
+                return failed(versionDisconnected());
+            }
+            if (cachedVersion != null) {
+                return CompletableFuture.completedFuture(cachedVersion);
+            }
+            start = versioning == null;
+            if (start) {
+                versioning = new VersionQuery(candidate, deadline);
+            }
+            query = versioning;
+            if (query.service != candidate) {
+                return failed(new IllegalStateException("NPatch remote version query is still finishing"));
+            }
+        }
+        if (start) {
+            CompletableFuture<Long> request = new CompletableFuture<>();
+            request.whenComplete((value, failure) -> finishVersion(query, value, failure));
+            dispatch(() -> {
+                try {
+                    if (!isCurrent(candidate)) {
+                        throw versionDisconnected();
+                    }
+                    return candidate.getFrameworkVersionCode();
+                } finally {
+                    query.callReturned = true;
+                }
+            }, request, deadline, () -> retireVersion(query));
+        }
+        return deadline - query.deadline < 0 ? beforeDeadline(query.result, deadline) : query.result;
+    }
+
+    private void finishVersion(VersionQuery query, Long value, Throwable failure) {
+        synchronized (this) {
+            if (expired(query.deadline)) {
+                failure = timeoutFailure();
+            } else if (failure == null && !isCurrent(query.service)) {
+                failure = versionDisconnected();
+            }
+            if (failure == null) {
+                cachedVersion = value;
+            }
+            if (query.callReturned) {
+                retireVersion(query);
+            }
+        }
+        if (failure == null) {
+            query.result.complete(value);
+        } else {
+            query.result.completeExceptionally(failure);
+        }
+    }
+
+    private synchronized void retireVersion(VersionQuery query) {
+        if (versioning == query) {
+            versioning = null;
+        }
+    }
+
+    private static RemoteException versionDisconnected() {
+        return new RemoteException("NPatch remote service disconnected during version check");
+    }
+
     private void finishOpen(CompletableFuture<IXposedService> attempt,
                             IXposedService candidate, Throwable failure) {
         synchronized (this) {
             if (failure == null) {
-                IBinder binder = candidate.asBinder();
                 try {
+                    IBinder binder = candidate.asBinder();
                     binder.linkToDeath(() -> invalidate(candidate), 0);
                     if (!binder.isBinderAlive()) {
                         throw new RemoteException("NPatch remote service died during connection");
                     }
+                    cachedVersion = null;
                     service = candidate;
-                } catch (RemoteException exception) {
+                } catch (RemoteException | RuntimeException exception) {
                     failure = exception;
                 }
             }
@@ -113,13 +201,21 @@ final class RemoteManagerConnection {
     }
 
     private void invalidate(IXposedService candidate) {
+        VersionQuery query;
         synchronized (this) {
-            if (service != candidate) {
-                return;
+            if (service == candidate) {
+                service = null;
+                cachedVersion = null;
             }
-            service = null;
+            query = versioning != null && versioning.service == candidate ? versioning : null;
         }
-        disconnected.accept(candidate);
+        try {
+            disconnected.accept(candidate);
+        } finally {
+            if (query != null) {
+                query.result.completeExceptionally(versionDisconnected());
+            }
+        }
     }
 
     private IXposedService request() {
@@ -162,9 +258,39 @@ final class RemoteManagerConnection {
         }
     }
 
-    static <T> CompletableFuture<T> submit(Callable<T> action, long deadline) {
+    private static <T> CompletableFuture<T> failed(Throwable failure) {
         CompletableFuture<T> result = new CompletableFuture<>();
-        dispatch(action, result, deadline, () -> {});
+        result.completeExceptionally(failure);
+        return result;
+    }
+
+    private static boolean expired(long deadline) {
+        return System.nanoTime() - deadline >= 0;
+    }
+
+    private static IllegalStateException timeoutFailure() {
+        return new IllegalStateException("NPatch remote service connection timed out", new TimeoutException());
+    }
+
+    private static <T> CompletableFuture<T> beforeDeadline(CompletableFuture<T> source, long deadline) {
+        CompletableFuture<T> result = new CompletableFuture<>();
+        ScheduledFuture<?> timeout;
+        try {
+            timeout = TIMER.schedule(() -> result.completeExceptionally(timeoutFailure()),
+                    Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
+        } catch (RejectedExecutionException failure) {
+            return failed(new IllegalStateException("NPatch remote deadline scheduler is unavailable", failure));
+        }
+        result.whenComplete((value, failure) -> timeout.cancel(false));
+        source.whenComplete((value, failure) -> {
+            if (expired(deadline)) {
+                result.completeExceptionally(timeoutFailure());
+            } else if (failure == null) {
+                result.complete(value);
+            } else {
+                result.completeExceptionally(failure);
+            }
+        });
         return result;
     }
 
@@ -172,25 +298,36 @@ final class RemoteManagerConnection {
                                      long deadline, Runnable finished) {
         Runnable task = () -> {
             try {
-                if (!result.isDone() && System.nanoTime() - deadline < 0) {
-                    T value = action.call();
-                    if (System.nanoTime() - deadline < 0) {
-                        result.complete(value);
-                    }
+                if (result.isDone()) {
+                    return;
                 }
+                if (expired(deadline)) {
+                    throw timeoutFailure();
+                }
+                T value = action.call();
+                if (expired(deadline)) {
+                    throw timeoutFailure();
+                }
+                result.complete(value);
             } catch (Exception failure) {
-                result.completeExceptionally(failure);
+                result.completeExceptionally(expired(deadline) ? timeoutFailure() : failure);
             } finally {
                 finished.run();
             }
         };
-        ScheduledFuture<?> timeout = TIMER.schedule(() -> {
-            if (result.completeExceptionally(new IllegalStateException(
-                    "NPatch remote service connection timed out", new TimeoutException()))
-                    && WORKERS.remove(task)) {
-                finished.run();
-            }
-        }, Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
+        ScheduledFuture<?> timeout;
+        try {
+            timeout = TIMER.schedule(() -> {
+                if (WORKERS.remove(task)) {
+                    finished.run();
+                }
+                result.completeExceptionally(timeoutFailure());
+            }, Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
+        } catch (RejectedExecutionException failure) {
+            finished.run();
+            result.completeExceptionally(new IllegalStateException("NPatch remote deadline scheduler is unavailable", failure));
+            return;
+        }
         result.whenComplete((value, failure) -> timeout.cancel(false));
         try {
             WORKERS.execute(task);
@@ -198,8 +335,9 @@ final class RemoteManagerConnection {
                 finished.run();
             }
         } catch (RejectedExecutionException failure) {
-            result.completeExceptionally(new IllegalStateException("NPatch remote connection queue is full", failure));
             finished.run();
+            result.completeExceptionally(expired(deadline) ? timeoutFailure()
+                    : new IllegalStateException("NPatch remote connection queue is full", failure));
         }
     }
 
