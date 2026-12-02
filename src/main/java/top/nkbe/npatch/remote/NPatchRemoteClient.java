@@ -377,8 +377,9 @@ public final class NPatchRemoteClient {
 
     private static final class RemotePreferences implements SharedPreferences {
         private static final long IPC_WAIT_NANOS = TimeUnit.SECONDS.toNanos(3);
+        private static final int APPLY_BATCH_WINDOW = 16;
         private static final ExecutorService EXECUTOR =
-                Executors.newFixedThreadPool(2, runnable -> {
+                Executors.newFixedThreadPool(3, runnable -> {
                     Thread thread = new Thread(runnable, "NPatch-RemoteApi");
                     thread.setDaemon(true);
                     return thread;
@@ -392,7 +393,8 @@ public final class NPatchRemoteClient {
         private final ContentObserver observer;
         private final Set<OnSharedPreferenceChangeListener> listeners =
                 Collections.newSetFromMap(new ConcurrentHashMap<>());
-        private final ArrayDeque<PreferenceDiff> pendingApplies = new ArrayDeque<>();
+        private final ArrayDeque<PendingApply> pendingApplies = new ArrayDeque<>();
+        private PendingApply mergeableApply;
         private CompletableFuture<Void> tail = CompletableFuture.completedFuture(null);
         private CompletableFuture<Void> initialLoad;
         private boolean observing;
@@ -526,6 +528,7 @@ public final class NPatchRemoteClient {
 
         // Enqueue under the group lock so publication and the remote execution order agree.
         private CompletableFuture<Void> enqueue(RemoteOperation operation) {
+            mergeableApply = null;
             CompletableFuture<Void> next = tail.thenRunAsync(() -> {
                 try {
                     operation.run();
@@ -666,18 +669,44 @@ public final class NPatchRemoteClient {
             }
         }
 
+        private static final class PendingApply {
+            final PreferenceDiff diff;
+
+            PendingApply(PreferenceDiff diff) {
+                this.diff = diff;
+            }
+        }
+
         private synchronized CompletableFuture<Void> write(PreferenceDiff diff, WritePermit permit) {
             if (diff == null) {
+                mergeableApply = null;
                 return tail;
             }
-            CompletableFuture<Void> task = enqueue(() -> writeToRemote(diff, permit));
-            if (permit == null) {
-                pendingApplies.addLast(diff);
-                Map<String, Object> updated = new HashMap<>(values);
-                diff.applyTo(updated);
-                showValues(updated);
+            if (permit != null) {
+                return enqueue(() -> writeToRemote(diff, permit));
             }
-            return task;
+
+            if (mergeableApply == null || pendingApplies.size() < APPLY_BATCH_WINDOW
+                    || !service.asBinder().isBinderAlive() || !mergeableApply.diff.mergeIfSmall(diff)) {
+                PendingApply apply = new PendingApply(diff);
+                pendingApplies.addLast(apply);
+                enqueue(() -> sendApply(apply));
+                mergeableApply = apply;
+            }
+
+            Map<String, Object> updated = new HashMap<>(values);
+            diff.applyTo(updated);
+            showValues(updated);
+            return tail;
+        }
+
+        private void sendApply(PendingApply apply) throws RemoteException {
+            synchronized (this) {
+                if (mergeableApply == apply) {
+                    mergeableApply = null;
+                }
+            }
+            writeToRemote(apply.diff, null);
         }
 
         private void writeToRemote(PreferenceDiff diff, WritePermit permit) throws RemoteException {
@@ -711,8 +740,8 @@ public final class NPatchRemoteClient {
 
         private void showProjectedValues() {
             Map<String, Object> projected = new HashMap<>(confirmedValues);
-            for (PreferenceDiff diff : pendingApplies) {
-                diff.applyTo(projected);
+            for (PendingApply apply : pendingApplies) {
+                apply.diff.applyTo(projected);
             }
             showValues(projected);
         }
@@ -752,7 +781,10 @@ public final class NPatchRemoteClient {
         }
 
         private static final class PreferenceDiff {
-            private final boolean clear;
+            // Leave room for Java serialization and the process-wide Binder buffer.
+            private static final long MAX_MERGED_UNITS = 16 * 1024;
+
+            private boolean clear;
             private final HashSet<String> deletes;
             private final HashMap<String, Object> puts;
 
@@ -774,6 +806,68 @@ public final class NPatchRemoteClient {
                         target.put(key, value);
                     }
                 });
+            }
+
+            boolean mergeIfSmall(PreferenceDiff later) {
+                long units = later.compactionUnits();
+                if (units > MAX_MERGED_UNITS || (!later.clear && compactionUnits() + units > MAX_MERGED_UNITS)) {
+                    return false;
+                }
+                if (later.clear) {
+                    clear = true;
+                    deletes.clear();
+                    puts.clear();
+                }
+                for (String key : later.deletes) {
+                    puts.remove(key);
+                    deletes.add(key);
+                }
+                later.puts.forEach((key, value) -> {
+                    deletes.remove(key);
+                    puts.put(key, value);
+                });
+                return true;
+            }
+
+            private long compactionUnits() {
+                long result = 128;
+                for (String key : deletes) {
+                    result += stringUnits(key);
+                    if (result > MAX_MERGED_UNITS) {
+                        return result;
+                    }
+                }
+                for (Map.Entry<String, Object> entry : puts.entrySet()) {
+                    result += stringUnits(entry.getKey());
+                    Object value = entry.getValue();
+                    if (value instanceof String) {
+                        result += stringUnits((String) value);
+                    } else if (value instanceof Set<?>) {
+                        result += 64;
+                        for (Object item : (Set<?>) value) {
+                            if (item != null && !(item instanceof String)) {
+                                return MAX_MERGED_UNITS + 1;
+                            }
+                            result += stringUnits((String) item);
+                            if (result > MAX_MERGED_UNITS) {
+                                return result;
+                            }
+                        }
+                    } else if (value instanceof Boolean || value instanceof Integer
+                            || value instanceof Long || value instanceof Float) {
+                        result += 64;
+                    } else {
+                        return MAX_MERGED_UNITS + 1;
+                    }
+                    if (result > MAX_MERGED_UNITS) {
+                        return result;
+                    }
+                }
+                return result;
+            }
+
+            private static long stringUnits(String text) {
+                return 32 + (text == null ? 0 : 3L * text.length());
             }
 
             Bundle toBundle() {
